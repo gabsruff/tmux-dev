@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# tmux-focus-zed <dir>
+# Swap the running Zed instance to <dir>. Called by the tmux `zed` window
+# button (hook in ~/.tmux.conf). The `-r/--reuse` flag points the existing
+# Zed window at the new path instead of spawning a new one.
+set -euo pipefail
+
+dir="${1:-}"
+[[ -z "$dir" || ! -d "$dir" ]] && exit 0
+
+zeditor --reuse "$dir" >/dev/null 2>&1 &
+disown || true

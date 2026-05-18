@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# dev — pick a project, open Zed + a tmux session with claude (`code` window)
+# and an empty shell (`run` window). M-r opens the nxr popup from anywhere.
+
+# Catppuccin Mocha theme for fzf — cursor line matches the active-tab style
+export FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:-} \
+--color=bg+:#89b4fa,bg:#1e1e2e,spinner:#f5e0dc,hl:#f9e2af:bold \
+--color=fg:#cdd6f4,header:#f38ba8,info:#cba6f7,pointer:#f5e0dc \
+--color=marker:#b4befe,fg+:#1e1e2e:bold,prompt:#cba6f7,hl+:#f9e2af:bold \
+--color=selected-bg:#45475a \
+--color=border:#313244,label:#cdd6f4 \
+--info=inline-right \
+--pointer='' --marker=''"
+
+dir="$(zoxide query -l "$@" \
+  | fzf --prompt='dir> ' --height=50% --reverse --tiebreak=index \
+        --query="${*:-}" --select-1 --exit-0)"
+
+[[ -z "$dir" ]] && exit 0
+
+zoxide add "$dir" >/dev/null 2>&1 || true
+cd "$dir"
+
+session="$(basename "$dir")"
+
+if tmux has-session -t "$session" 2>/dev/null; then
+  if [[ -n "${TMUX:-}" ]]; then
+    exec tmux switch-client -t "$session"
+  else
+    exec tmux attach -t "$session"
+  fi
+fi
+
+idle_cmd='printf "\n  \033[1;36m▸ No running servers\033[0m\n\n  Start one with \033[1;33mCtrl+b\033[0m then \033[1;33mr\033[0m\n\n"; exec bash'
+zed_idle_cmd='printf "\n  \033[1;36m▸ Zed sync button\033[0m\n\n  Clicking this tab points the Zed window at this worktree.\n\n"; exec bash'
+
+tmux new-session -d -s "$session" -c "$dir" -n ai-agent 'claude'
+tmux new-window  -t "$session:" -c "$dir" -n run "$idle_cmd"
+run_pane_id="$(tmux display-message -p -t "$session:run" '#{pane_id}')"
+tmux set-option -p -t "$run_pane_id" '@nxr_idle' 1 >/dev/null
+tmux set-window-option -t "$session:run" pane-border-status top >/dev/null
+tmux select-pane -t "$run_pane_id" -T 'idle' >/dev/null
+tmux new-window  -t "$session:" -c "$dir" -n zed "$zed_idle_cmd"
+tmux select-window -t "$session:ai-agent"
+
+if [[ -n "${TMUX:-}" ]]; then
+  exec tmux switch-client -t "$session"
+else
+  exec tmux attach -t "$session"
+fi

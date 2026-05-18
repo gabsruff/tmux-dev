@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# nxr — Nx target picker, integrates with `dev` tmux sessions.
+#   nxr            single-shot: pick a target, spawn it, exit.
+#   nxr --loop     stay open after each spawn (used by the M-r popup).
+#   nxr --refresh  invalidate cache and re-index targets.
+
+# Catppuccin Mocha theme for fzf — cursor line matches the active-tab style
+export FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:-} \
+--color=bg+:#89b4fa,bg:#1e1e2e,spinner:#f5e0dc,hl:#f9e2af:bold \
+--color=fg:#cdd6f4,header:#f38ba8,info:#cba6f7,pointer:#f5e0dc \
+--color=marker:#b4befe,fg+:#1e1e2e:bold,prompt:#cba6f7,hl+:#f9e2af:bold \
+--color=selected-bg:#45475a \
+--color=border:#313244,label:#cdd6f4 \
+--info=inline-right \
+--pointer='' --marker=''"
+
+pino_targets=(
+  admin-api:serve
+  reporting-api:serve
+  customer-api:serve
+)
+
+# Custom workspace commands — merged into the searchable list (not pinned).
+# Dispatched in spawn_in_run() by prefix; each name maps to a handler below.
+custom_commands=(
+  custom:db-set-user
+  custom:pnpm-install
+)
+
+force_refresh=0
+loop_mode=0
+custom_exec_target=""
+spawn_target=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -r|--refresh)  force_refresh=1; shift ;;
+    --loop)        loop_mode=1; shift ;;
+    --custom-exec) custom_exec_target="${2:-}"; shift 2 ;;
+    --spawn)       spawn_target="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+find_workspace_root() {
+  local dir="$1"
+  while [[ "$dir" != "/" && -n "$dir" ]]; do
+    [[ -f "$dir/nx.json" ]] && { echo "$dir"; return 0; }
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+
+# Find the Nx workspace. From a popup, $PWD inherits from the triggering
+# pane. If that fails, fall back to the `run` window's pane path.
+root="$(find_workspace_root "$PWD" 2>/dev/null || true)"
+if [[ -z "$root" && -n "${TMUX:-}" ]]; then
+  session="$(tmux display-message -p '#S')"
+  run_path="$(tmux display-message -p -t "$session:run" '#{pane_current_path}' 2>/dev/null || true)"
+  [[ -n "$run_path" ]] && root="$(find_workspace_root "$run_path" 2>/dev/null || true)"
+fi
+if [[ -z "$root" ]]; then
+  echo "nxr: not inside an Nx workspace (no nx.json found)" >&2
+  exit 1
+fi
+
+if [[ -x "$root/node_modules/.bin/nx" ]]; then
+  nx="$root/node_modules/.bin/nx"
+else
+  nx="npx --no-install nx"
+fi
+
+cd "$root"
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nxr"
+mkdir -p "$state_dir"
+ws_id="$(printf '%s' "$root" | sha1sum | cut -c1-12)"
+recents_file="$state_dir/recents-$ws_id"
+cache_file="$state_dir/cache-$ws_id"
+touch "$recents_file"
+
+needs_refresh=$force_refresh
+if [[ -n "$custom_exec_target" || -n "$spawn_target" ]]; then
+  needs_refresh=0
+elif [[ ! -s "$cache_file" ]]; then
+  needs_refresh=1
+elif [[ "$root/nx.json" -nt "$cache_file" ]] \
+  || [[ "$root/package.json" -nt "$cache_file" ]] \
+  || [[ "$root/pnpm-lock.yaml" -nt "$cache_file" ]] \
+  || [[ "$root/package-lock.json" -nt "$cache_file" ]] \
+  || [[ "$root/yarn.lock" -nt "$cache_file" ]]; then
+  needs_refresh=1
+fi
+
+if (( needs_refresh )); then
+  echo "nxr: indexing targets..." >&2
+  graph_file="$(mktemp -t nxr-graph.XXXXXX.json)"
+  trap 'rm -f "$graph_file"' EXIT
+  if ! $nx graph --file="$graph_file" >/dev/null 2>&1; then
+    echo "nxr: failed to generate project graph" >&2
+    exit 1
+  fi
+  jq -r '
+    (.graph.nodes // .nodes // {})
+    | to_entries[]
+    | .key as $p
+    | (.value.data.targets // {})
+    | keys[]
+    | "\($p):\(.)"
+  ' "$graph_file" | awk 'NF' | sort -u > "$cache_file"
+fi
+
+build_list() {
+  local all_pairs
+  all_pairs="$(cat "$cache_file")"
+  if (( ${#custom_commands[@]} > 0 )); then
+    all_pairs="$(printf '%s\n%s\n' "$all_pairs" "$(printf '%s\n' "${custom_commands[@]}")" \
+      | awk 'NF && !seen[$0]++')"
+  fi
+  [[ -z "$all_pairs" ]] && return 1
+  if [[ -s "$recents_file" ]]; then
+    local recents_in_pool non_recents
+    recents_in_pool="$(grep -Fxf <(printf '%s\n' "$all_pairs") "$recents_file" || true)"
+    non_recents="$(printf '%s\n' "$all_pairs" | grep -Fxv -f "$recents_file" || true)"
+    printf '%s\n%s\n' "$recents_in_pool" "$non_recents"
+  else
+    printf '%s\n' "$all_pairs"
+  fi
+}
+
+update_recents() {
+  local pair="$1"
+  { echo "$pair"; cat "$recents_file"; } \
+    | awk 'NF && !seen[$0]++' | head -n 20 > "$recents_file.tmp"
+  mv "$recents_file.tmp" "$recents_file"
+}
+
+handle_custom_command() {
+  local pair="$1"
+  case "$pair" in
+    custom:db-set-user)  custom_db_set_user ;;
+    custom:pnpm-install) custom_pnpm_install ;;
+    *) echo "nxr: unknown custom command: $pair" >&2; return 1 ;;
+  esac
+}
+
+# Called via `nxr --custom-exec <name>` from inside a spawned pane —
+# runs the actual logic for customs that have a separate "impl" function.
+handle_custom_exec() {
+  local pair="$1"
+  case "$pair" in
+    custom:db-set-user) _db_set_user_impl ;;
+    *) echo "nxr: no inline impl for $pair" >&2; return 1 ;;
+  esac
+}
+
+_db_set_user_impl() {
+  local lando="$HOME/.lando/bin/lando"
+  if [[ ! -x "$lando" ]]; then
+    echo "✗ lando not found at $lando" >&2
+    return 1
+  fi
+  if [[ ! -f "$root/.base-port" ]]; then
+    echo "✗ .base-port not found in $root" >&2
+    return 1
+  fi
+
+  local port db
+  port=$(<"$root/.base-port"); port="${port//[[:space:]]/}"
+  if [[ -z "$port" ]]; then
+    echo "✗ .base-port is empty" >&2
+    return 1
+  fi
+  if [[ "$port" == "3000" ]]; then
+    db="database"
+  else
+    db="database_${port}"
+  fi
+  echo "→ db-set-user on $db"
+
+  local q
+  q=$("$lando" ssh database -c "psql -U postgres -d $db -tAc 'SELECT to_regclass(\$\$\"User\"\$\$);'" 2>/dev/null | tr -d '[:space:]')
+  if [[ -z "$q" ]]; then
+    echo "You must seed the db first."
+    return 0
+  fi
+
+  local cnt
+  cnt=$("$lando" ssh database -c "psql -U postgres -d $db -tAc 'SELECT count(*) FROM \"User\";'" 2>/dev/null | tr -d '[:space:]')
+  if [[ "$cnt" == "0" ]]; then
+    echo "You must seed the db first."
+    return 0
+  fi
+
+  local g
+  g=$("$lando" ssh database -c "psql -U postgres -d $db -tAc 'SELECT 1 FROM \"User\" WHERE email=\$\$gabriel@d4n3rd.com\$\$ LIMIT 1;'" 2>/dev/null | tr -d '[:space:]')
+  if [[ "$g" == "1" ]]; then
+    echo "✓ gabriel@d4n3rd.com already exists."
+    return 0
+  fi
+
+  local u
+  u=$("$lando" ssh database -c "psql -U postgres -d $db -tAc 'UPDATE \"User\" SET email=\$\$gabriel@d4n3rd.com\$\$ WHERE email=\$\$owner@d4n3rd.com\$\$ RETURNING 1;'" 2>/dev/null | tr -d '[:space:]')
+  if [[ "$u" == "1" ]]; then
+    echo "✓ Replaced owner@d4n3rd.com → gabriel@d4n3rd.com."
+  else
+    echo "✗ Neither gabriel@d4n3rd.com nor owner@d4n3rd.com found in User."
+    return 1
+  fi
+}
+
+custom_db_set_user() {
+  # Spawn in the run window; pane re-enters nxr with --custom-exec so the
+  # SQL output appears there. Title matches the spawn key so `prefix R` can
+  # reload this pane.
+  _spawn_in_run_window 'nxr --custom-exec custom:db-set-user' 'custom:db-set-user'
+}
+
+custom_pnpm_install() {
+  _spawn_in_run_window 'pnpm install' 'custom:pnpm-install'
+}
+
+# Spawn an arbitrary command in the `run` window — reuses the idle-pane
+# replacement, layout, and pane-title logic shared with nx targets.
+# Inside tmux the command is wrapped with `; exec bash` so the pane stays
+# open after the command exits (failures and finished one-shots stay visible).
+_spawn_in_run_window() {
+  local cmd="$1" title="$2"
+
+  if [[ -z "${TMUX:-}" ]]; then
+    echo "+ $cmd" >&2
+    exec bash -c "$cmd"
+  fi
+
+  cmd="$cmd; exec bash"
+
+  local session run_target
+  session="$(tmux display-message -p '#S')"
+  run_target="$session:run"
+
+  if ! tmux list-windows -t "$session" -F '#W' 2>/dev/null | grep -qx run; then
+    local idle_cmd='printf "\n  \033[1;36m▸ No running servers\033[0m\n\n  Start one with \033[1;33mCtrl+b\033[0m then \033[1;33mr\033[0m\n\n"; exec bash'
+    tmux new-window -t "$session:" -c "$root" -n run "$idle_cmd" >/dev/null
+    local new_pane_id
+    new_pane_id=$(tmux display-message -p -t "$run_target" '#{pane_id}')
+    tmux set-option -p -t "$new_pane_id" '@nxr_idle' 1 >/dev/null
+    tmux set-window-option -t "$run_target" pane-border-status top >/dev/null
+    tmux select-pane -t "$new_pane_id" -T 'idle' >/dev/null
+  fi
+
+  # If a pane already runs this exact target (matched by title), restart it
+  # in place instead of splitting a new one — also covers the "process died,
+  # pane dropped to bash" case so spawning the same target acts as a restart.
+  local existing_pane_id
+  existing_pane_id=$(tmux list-panes -t "$run_target" -F '#{pane_id}|#{pane_title}' 2>/dev/null \
+    | awk -F'|' -v t="$title" '$2 == t {print $1; exit}')
+  if [[ -n "$existing_pane_id" ]]; then
+    tmux respawn-pane -k -t "$existing_pane_id" -c "$root" "$cmd"
+    tmux select-pane -t "$existing_pane_id" -T "$title" >/dev/null
+    tmux select-window -t "$run_target" >/dev/null
+    return 0
+  fi
+
+  local pane_count
+  pane_count=$(tmux list-panes -t "$run_target" -F '#{pane_id}' | wc -l)
+
+  if (( pane_count == 1 )); then
+    local first_pane_id is_idle
+    first_pane_id=$(tmux display-message -p -t "$run_target" '#{pane_id}')
+    is_idle="$(tmux show-options -p -t "$first_pane_id" -v '@nxr_idle' 2>/dev/null || true)"
+    if [[ "$is_idle" == "1" ]]; then
+      tmux set-option -p -t "$first_pane_id" -u '@nxr_idle' >/dev/null
+      tmux respawn-pane -k -t "$first_pane_id" -c "$root" "$cmd"
+      tmux select-pane -t "$first_pane_id" -T "$title" >/dev/null
+      tmux select-window -t "$run_target" >/dev/null
+      return 0
+    fi
+  fi
+
+  local new_pane_id
+  new_pane_id=$(tmux split-window -t "$run_target" -c "$root" -P -F '#{pane_id}' "$cmd")
+  tmux select-pane -t "$new_pane_id" -T "$title" >/dev/null
+
+  if (( pane_count + 1 <= 3 )); then
+    tmux select-layout -t "$run_target" even-horizontal >/dev/null
+  else
+    tmux select-layout -t "$run_target" tiled >/dev/null
+  fi
+
+  tmux select-window -t "$run_target" >/dev/null
+}
+
+spawn_in_run() {
+  local pair="$1"
+
+  if [[ "$pair" == custom:* ]]; then
+    handle_custom_command "$pair" || true
+    return 0
+  fi
+
+  if [[ -z "${TMUX:-}" ]]; then
+    echo "+ nx run $pair" >&2
+    exec $nx run "$pair"
+  fi
+
+  local cmd="$nx run $pair"
+  local pino_pretty=""
+  for candidate in \
+    "$root/node_modules/.bin/pino-pretty" \
+    "$root/node_modules/.pnpm/node_modules/.bin/pino-pretty"; do
+    if [[ -x "$candidate" ]]; then
+      pino_pretty="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$pino_pretty" ]] && command -v pino-pretty >/dev/null 2>&1; then
+    pino_pretty="pino-pretty"
+  fi
+  if [[ -n "$pino_pretty" ]]; then
+    for t in "${pino_targets[@]}"; do
+      if [[ "$pair" == "$t" ]]; then
+        cmd="$nx run $pair 2>&1 | $pino_pretty"
+        break
+      fi
+    done
+  fi
+
+  _spawn_in_run_window "$cmd" "$pair"
+}
+
+run_picker() {
+  local list selection
+  list="$(build_list)" || {
+    echo "nxr: no targets found (try: nxr --refresh)" >&2
+    return 1
+  }
+  local prompt
+  prompt=$'\e[1;48;2;203;166;247;38;2;30;30;46m nx-command \e[0m '
+  selection="$(printf '%s\n' "$list" | awk 'NF' \
+    | fzf --prompt="$prompt" --reverse --tiebreak=index)" || return 1
+  [[ -z "$selection" ]] && return 1
+  update_recents "$selection"
+  spawn_in_run "$selection" || return 1
+}
+
+if [[ -n "$custom_exec_target" ]]; then
+  handle_custom_exec "$custom_exec_target"
+  exit $?
+fi
+
+if [[ -n "$spawn_target" ]]; then
+  # Sanity: only allow things that look like an nx target or a custom command.
+  if [[ "$spawn_target" != *:* ]]; then
+    echo "nxr: refusing to --spawn '$spawn_target' (not a target)" >&2
+    exit 1
+  fi
+  spawn_in_run "$spawn_target"
+  exit $?
+fi
+
+if (( loop_mode )); then
+  while run_picker; do :; done
+else
+  run_picker || true
+fi

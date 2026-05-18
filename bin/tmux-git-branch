@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+path=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null) || exit 0
+[[ -d "$path" ]] || exit 0
+cd "$path" || exit 0
+git symbolic-ref --short HEAD 2>/dev/null \
+  || git rev-parse --short HEAD 2>/dev/null \
+  || true
